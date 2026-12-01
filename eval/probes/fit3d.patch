@@ -1,0 +1,244 @@
+diff --git a/eval_scripts/baseline/linear_eval_depth_mtv.sh b/eval_scripts/baseline/linear_eval_depth_mtv.sh
+new file mode 100644
+index 0000000..7e0024f
+--- /dev/null
++++ b/eval_scripts/baseline/linear_eval_depth_mtv.sh
+@@ -0,0 +1,24 @@
++#!/bin/bash
++# NYUv2 linear depth probing for MTV, e.g.:  bash eval_scripts/baseline/linear_eval_depth_mtv.sh mtv_base
++# Optional second argument: Hub ID or local directory of the weights (default: the released model).
++# Set NGPU to use fewer than 8 GPUs, e.g.:  NGPU=4 bash eval_scripts/baseline/linear_eval_depth_mtv.sh mtv_base
++
++model=${1:-mtv_base} # ["mtv_base", "mtv_large"]
++model_path=$2
++ngpu=${NGPU:-8}
++# 38,400 iterations on 8 GPUs, proportionally more on fewer GPUs; the model is evaluated once, at the end
++max_iters=$((38400 * 8 / ngpu))
++if [[ $model == *"base"* ]]; then
++    vit="b16"
++elif [[ $model == *"large"* ]]; then
++    vit="l16"
++fi
++config="evaluation/baseline_configs/mtv_${vit}_nyu_depth_linear_config.py"
++workdir="work_dirs/baseline_depth_eval/nyu/${model}"
++bash evaluation/scripts/dist_eval_depth.sh \
++    ${config} ${ngpu} \
++    --backbone-type $model \
++    ${model_path:+--model-path $model_path} \
++    --work-dir ${workdir} \
++    --eval_baseline \
++    --options runner.max_iters=$max_iters checkpoint_config.interval=$max_iters evaluation.interval=$max_iters
+diff --git a/evaluation/baseline_configs/mtv_b16_nyu_depth_linear_config.py b/evaluation/baseline_configs/mtv_b16_nyu_depth_linear_config.py
+new file mode 100644
+index 0000000..3e17eca
+--- /dev/null
++++ b/evaluation/baseline_configs/mtv_b16_nyu_depth_linear_config.py
+@@ -0,0 +1,73 @@
++_base_ = "./vitb_nyu_depth_linear_config.py"  # FiT3D's ViT-B recipe
++
++# SigLIP normalization; the pipelines are restated because they contain it
++img_norm_cfg = dict(mean=[127.5, 127.5, 127.5], std=[127.5, 127.5, 127.5], to_rgb=True)
++crop_size = (416, 544)
++train_pipeline = [
++    dict(type="LoadImageFromFile"),
++    dict(type="DepthLoadAnnotations"),
++    dict(type="NYUCrop", depth=True),
++    dict(type="RandomRotate", prob=0.5, degree=2.5),
++    dict(type="RandomFlip", prob=0.5),
++    dict(type="RandomCrop", crop_size=crop_size),
++    dict(
++        type="ColorAug",
++        prob=0.5,
++        gamma_range=[0.9, 1.1],
++        brightness_range=[0.75, 1.25],
++        color_range=[0.9, 1.1],
++    ),
++    dict(type="Normalize", **img_norm_cfg),
++    dict(type="DefaultFormatBundle"),
++    dict(
++        type="Collect",
++        keys=["img", "depth_gt"],
++        meta_keys=(
++            "filename",
++            "ori_filename",
++            "ori_shape",
++            "img_shape",
++            "pad_shape",
++            "scale_factor",
++            "flip",
++            "flip_direction",
++            "img_norm_cfg",
++            "cam_intrinsic",
++        ),
++    ),
++]
++test_pipeline = [
++    dict(type="LoadImageFromFile"),
++    dict(
++        type="MultiScaleFlipAug",
++        img_scale=(480, 640),
++        flip=True,
++        flip_direction="horizontal",
++        transforms=[
++            dict(type="RandomFlip", direction="horizontal"),
++            dict(type="Normalize", **img_norm_cfg),
++            dict(type="ImageToTensor", keys=["img"]),
++            dict(
++                type="Collect",
++                keys=["img"],
++                meta_keys=(
++                    "filename",
++                    "ori_filename",
++                    "ori_shape",
++                    "img_shape",
++                    "pad_shape",
++                    "scale_factor",
++                    "flip",
++                    "flip_direction",
++                    "img_norm_cfg",
++                    "cam_intrinsic",
++                ),
++            ),
++        ],
++    ),
++]
++data = dict(
++    train=dict(pipeline=train_pipeline),
++    val=dict(pipeline=test_pipeline),
++    test=dict(pipeline=test_pipeline),
++)
+diff --git a/evaluation/baseline_configs/mtv_l16_nyu_depth_linear_config.py b/evaluation/baseline_configs/mtv_l16_nyu_depth_linear_config.py
+new file mode 100644
+index 0000000..f9e9aa8
+--- /dev/null
++++ b/evaluation/baseline_configs/mtv_l16_nyu_depth_linear_config.py
+@@ -0,0 +1,8 @@
++_base_ = "./mtv_b16_nyu_depth_linear_config.py"
++model = dict(
++    backbone=dict(out_indices=[23]),
++    decode_head=dict(
++        in_channels=[1024],
++        channels=2048,  # patch token + pooled token
++    ),
++)
+diff --git a/evaluation/depth/datasets/nyu.py b/evaluation/depth/datasets/nyu.py
+index da4bbde..9923200 100644
+--- a/evaluation/depth/datasets/nyu.py
++++ b/evaluation/depth/datasets/nyu.py
+@@ -282,25 +282,6 @@ class NYUDataset(Dataset):
+                 self.max_depth,
+             )
+ 
+-            
+-            rmse = eval[4]
+-
+-            viz_gt = render_depth(depth_map_gt[0])
+-            viz_pred = render_depth(pred[0])
+-
+-            ### NYUd
+-            strs = self.img_infos[index]['filename'].split('/')
+-
+-            # img_name = strs[-2] + '_' + strs[-1]
+-            # gt_output_file = os.path.join('viz_depth/nyud', 'gt', img_name)
+-            # viz_gt.save(gt_output_file) 
+-
+-            img_name = strs[-2] + '_' + strs[-1].split('.jpg')[0] + '_ours_' + str(round(rmse,4)) +'.jpg'
+-            pred_output_file = os.path.join('viz_depth/nyud', 'ours', img_name)
+-
+-            
+-            viz_pred.save(pred_output_file) 
+-
+             pre_eval_results.append(eval)
+ 
+             # save prediction results
+diff --git a/evaluation/depth/models/decode_heads/linear_head.py b/evaluation/depth/models/decode_heads/linear_head.py
+index 03ad44d..67ea16f 100644
+--- a/evaluation/depth/models/decode_heads/linear_head.py
++++ b/evaluation/depth/models/decode_heads/linear_head.py
+@@ -80,11 +80,7 @@ class BNHead(DepthBaseDecodeHead):
+                 x, cls_token = x[0], x[1]
+                 if len(x.shape) == 2:
+                     x = x[:, :, None, None]
+-                # cls_token = cls_token[:, :, None, None].expand_as(x)
+-                ## small: 
+-                cls_token = cls_token[:, :, None, None].expand_as(x[:,:384,:,:])
+-                ## base:
+-                # cls_token = cls_token[:, :, None, None].expand_as(x[:,:768,:,:])
++                cls_token = cls_token[:, :, None, None].expand(-1, -1, *x.shape[2:])
+                 inputs[i] = torch.cat((x, cls_token), 1)
+             else:
+                 # x = x[0]
+diff --git a/linear_evaluate_depth.py b/linear_evaluate_depth.py
+index 458464d..de5c6f5 100644
+--- a/linear_evaluate_depth.py
++++ b/linear_evaluate_depth.py
+@@ -15,6 +15,7 @@ from mmseg.apis import set_random_seed
+ from mmseg.utils import collect_env, get_root_logger
+ 
+ from utils.model_utils import build_2d_model
++from utils.model_utils_mtv import build_mtv_model
+ from linear_evaluate_fit3d import FiT3D
+ from evaluation.depth.apis import train_depther
+ from evaluation.depth.datasets import build_dataset
+@@ -37,6 +38,7 @@ def parse_args():
+         default="dinov2_small",
+         help="model type",
+     )
++    parser.add_argument("--model-path", default=None, help="override the MTV weights (Hub ID or local directory)")
+     parser.add_argument("--eval_baseline", action="store_true", default=False)
+     parser.add_argument(
+         "--no-validate",
+@@ -147,7 +149,10 @@ def main(args):
+     device = torch.device("cuda")
+ 
+     if args.eval_baseline:
+-        vit = build_2d_model(args.backbone_type)
++        if args.backbone_type.startswith("mtv"):
++            vit = build_mtv_model(args.backbone_type, model_path=args.model_path)
++        else:
++            vit = build_2d_model(args.backbone_type)
+         vit = vit.to(device)
+         backbone_model = vit
+     else:
+diff --git a/utils/model_utils_mtv.py b/utils/model_utils_mtv.py
+new file mode 100644
+index 0000000..0aba574
+--- /dev/null
++++ b/utils/model_utils_mtv.py
+@@ -0,0 +1,36 @@
++"""MTV backbone for the linear probing evaluation: a SigLIP vision tower in Hugging Face format."""
++import types
++
++from transformers import SiglipVisionModel
++
++model_card = {
++    "mtv_base": "Becomebright/MTV-base-patch16-224",
++    "mtv_large": "Becomebright/MTV-large-patch16-256",
++}
++
++
++def get_intermediate_layers(self, x, n, reshape=False, return_class_token=False, norm=True):
++    """Returns the features of the single layer `n[0]` in the format of the timm models used by FiT3D.
++
++    `n=[i]` selects `hidden_states[i]`, the output of the i-th transformer block (0 is the patch embedding).
++    The pooled token of the attention pooling head stands in for the class token.
++    """
++    assert len(n) == 1, f"expected a single layer index, got {n}"
++    out = self(pixel_values=x, output_hidden_states=True, interpolate_pos_encoding=True)
++    feats = out.hidden_states[n[0]]
++    if norm:
++        feats = self.vision_model.post_layernorm(feats)
++    if reshape:
++        B, _, H, W = x.shape
++        p = self.config.patch_size
++        feats = feats.reshape(B, H // p, W // p, -1).permute(0, 3, 1, 2).contiguous()
++    return ((feats, out.pooler_output),) if return_class_token else (feats,)
++
++
++def build_mtv_model(model_name, model_path=None):
++    """`model_path` overrides the Hub ID, e.g. with an `export_model.py` output directory."""
++    model = SiglipVisionModel.from_pretrained(model_path or model_card[model_name])
++    # The two attributes of timm models that the depth evaluation reads
++    model.get_intermediate_layers = types.MethodType(get_intermediate_layers, model)
++    model.patch_embed = types.SimpleNamespace(patch_size=(model.config.patch_size,) * 2)
++    return model

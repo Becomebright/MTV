@@ -1,0 +1,146 @@
+diff --git a/configs/backbone/mtv_b16.yaml b/configs/backbone/mtv_b16.yaml
+new file mode 100644
+index 0000000..6cf8dea
+--- /dev/null
++++ b/configs/backbone/mtv_b16.yaml
+@@ -0,0 +1,4 @@
++_target_: evals.models.mtv.MTV
++checkpoint: Becomebright/MTV-base-patch16-224
++output: dense
++layer: -1
+diff --git a/configs/backbone/mtv_l16.yaml b/configs/backbone/mtv_l16.yaml
+new file mode 100644
+index 0000000..7daadcd
+--- /dev/null
++++ b/configs/backbone/mtv_l16.yaml
+@@ -0,0 +1,4 @@
++_target_: evals.models.mtv.MTV
++checkpoint: Becomebright/MTV-large-patch16-256
++output: dense
++layer: -1
+diff --git a/evals/datasets/spair.py b/evals/datasets/spair.py
+index 983b747..ca9271a 100644
+--- a/evals/datasets/spair.py
++++ b/evals/datasets/spair.py
+@@ -84,6 +84,9 @@ class SPairDataset(torch.utils.data.Dataset):
+         elif image_mean == "imagenet":
+             mean = [0.485, 0.456, 0.406]
+             std = [0.229, 0.224, 0.225]
++        elif image_mean == "siglip":
++            mean = [0.5, 0.5, 0.5]
++            std = [0.5, 0.5, 0.5]
+         else:
+             raise ValueError()
+ 
+diff --git a/evals/datasets/utils.py b/evals/datasets/utils.py
+index 91faa2a..84def36 100644
+--- a/evals/datasets/utils.py
++++ b/evals/datasets/utils.py
+@@ -48,6 +48,9 @@ def get_navi_transforms(
+     elif image_mean == "None":
+         mean = [0.0, 0.0, 0.0]
+         std = [1.0, 1.0, 1.0]
++    elif image_mean == "siglip":
++        mean = [0.5, 0.5, 0.5]
++        std = [0.5, 0.5, 0.5]
+     else:
+         raise ValueError()
+ 
+diff --git a/evals/models/mtv.py b/evals/models/mtv.py
+new file mode 100644
+index 0000000..d5fefe2
+--- /dev/null
++++ b/evals/models/mtv.py
+@@ -0,0 +1,61 @@
++"""MTV backbone: the SigLIP vision tower of a model in Hugging Face format."""
++import torch
++from transformers import SiglipVisionModel
++
++from .utils import center_padding, tokens_to_output
++
++
++class MTV(torch.nn.Module):
++    def __init__(
++        self,
++        checkpoint="Becomebright/MTV-base-patch16-224",
++        output="dense",
++        layer=-1,
++        return_multilayer=False,
++    ):
++        super().__init__()
++
++        assert output in ["gap", "dense"], "Options: [gap, dense]"
++        self.output = output
++        self.checkpoint_name = checkpoint
++
++        self.vit = SiglipVisionModel.from_pretrained(checkpoint).vision_model.requires_grad_(False)
++        self.patch_size = self.vit.config.patch_size
++
++        feat_dim = self.vit.config.hidden_size
++        num_layers = self.vit.config.num_hidden_layers
++        multilayers = [
++            num_layers // 4 - 1,
++            num_layers // 2 - 1,
++            num_layers // 4 * 3 - 1,
++            num_layers - 1,
++        ]
++        if return_multilayer:
++            self.feat_dim = [feat_dim, feat_dim, feat_dim, feat_dim]
++            self.multilayers = multilayers
++        else:
++            self.feat_dim = feat_dim
++            layer = multilayers[-1] if layer == -1 else layer
++            self.multilayers = [layer]
++        # a single last layer is taken after the final layer norm
++        self.apply_final_norm = self.multilayers == [num_layers - 1]
++
++        # define layer name (for logging)
++        self.layer = "-".join(str(_x) for _x in self.multilayers)
++
++    def forward(self, images):
++        images = center_padding(images, self.patch_size)
++        _, _, img_h, img_w = images.shape
++        out_h, out_w = img_h // self.patch_size, img_w // self.patch_size
++
++        x = self.vit.embeddings(images, interpolate_pos_encoding=True)
++        embeds = []
++        for i, blk in enumerate(self.vit.encoder.layers):
++            x = blk(x, attention_mask=None)
++            if i in self.multilayers:
++                embeds.append(x)
++        if self.apply_final_norm:
++            embeds = [self.vit.post_layernorm(x)]
++
++        outputs = [tokens_to_output(self.output, x_i, None, (out_h, out_w)) for x_i in embeds]
++        return outputs[0] if len(outputs) == 1 else outputs
+diff --git a/evaluate_navi_correspondence.py b/evaluate_navi_correspondence.py
+index e03c4f4..88cfecf 100644
+--- a/evaluate_navi_correspondence.py
++++ b/evaluate_navi_correspondence.py
+@@ -112,10 +112,13 @@ def main(cfg: DictConfig):
+     results = []
+ 
+     metric_thresh = [0.01, 0.02, 0.05]
++    avg_recall = 0
+     for _th in metric_thresh:
+         recall_i = 100 * (err_3d < _th).float().mean()
+         print(f"Recall at {_th:>.2f} m:  {recall_i:.2f}")
+         results.append(f"{recall_i:5.02f}")
++        avg_recall += recall_i / len(metric_thresh)
++    print(f"Average Recall:  {avg_recall:.2f}")
+ 
+     px_thresh = [5, 25, 50]
+     for _th in px_thresh:
+diff --git a/evaluate_spair_correspondence.py b/evaluate_spair_correspondence.py
+index 94bf76c..eb66bdd 100644
+--- a/evaluate_spair_correspondence.py
++++ b/evaluate_spair_correspondence.py
+@@ -120,7 +120,7 @@ def evaluate_dataset(model, dataset, thresh, verbose=False):
+ 
+ @hydra.main("./configs", "spair_correspondence", None)
+ def main(cfg: DictConfig):
+-    data_root = "/nfs/turbo/justincj-turbo/mbanani/projects/geoeval/data/SPair-71k"
++    data_root = "data/SPair-71k"
+     thresh = 0.10
+ 
+     # ===== Get model =====

@@ -15,6 +15,7 @@ numpy
 pillow
 pyarrow
 tensorboard
+tqdm
 
 # Optional: enables fused cross-entropy in iBOT patch loss to reduce memory usage
 # xformers

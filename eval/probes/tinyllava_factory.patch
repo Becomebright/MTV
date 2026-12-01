@@ -1,0 +1,329 @@
+diff --git a/scripts/train/qwen2/train_mtv_qwen2.5_3b.sh b/scripts/train/qwen2/train_mtv_qwen2.5_3b.sh
+new file mode 100644
+index 0000000..5d07756
+--- /dev/null
++++ b/scripts/train/qwen2/train_mtv_qwen2.5_3b.sh
+@@ -0,0 +1,80 @@
++#!/bin/bash
++# Two-stage TinyLLaVA training with a frozen MTV vision encoder and Qwen2.5-3B: the connector is pretrained on
++# LLaVA-558K, then the connector and the LLM are fine-tuned on LLaVA-NeXT-779K. Run from the repository root.
++set -euo pipefail
++
++DATA_PATH=${DATA_PATH:-datasets/Pretrain/blip_laion_cc_sbu_558k.json}
++IMAGE_PATH=${IMAGE_PATH:-datasets/Pretrain}
++FINETUNE_DATA_PATH=${FINETUNE_DATA_PATH:-datasets/Instruct/llava_next_779k.json}
++FINETUNE_IMAGE_PATH=${FINETUNE_IMAGE_PATH:-datasets/Instruct/images}
++
++RUN_NAME=${RUN_NAME:-mtv_b16-qwen2.5_3b}
++LLM_VERSION=${LLM_VERSION:-Qwen/Qwen2.5-3B}
++# "siglip:" selects the SigLIP vision tower class; it is followed by a Hub ID or a local directory in Hugging Face format
++VT_VERSION=${VT_VERSION:-siglip:Becomebright/MTV-base-patch16-224}
++# The per-device batch sizes below give global batch sizes of 256 (pretraining) and 128 (fine-tuning) on 8 GPUs.
++# Extra arguments are passed to both stages, e.g. "--gradient_accumulation_steps 2" with GPUS=4.
++GPUS=${GPUS:-8}
++
++# Arguments shared by both stages. "cls_patch" keeps every token of the selected layer: SigLIP has no class token to drop.
++COMMON=(
++    --deepspeed ./scripts/zero2.json
++    --is_multimodal True
++    --model_name_or_path $LLM_VERSION
++    --vision_tower $VT_VERSION
++    --connector_type mlp2x_gelu
++    --mm_vision_select_layer -2
++    --mm_vision_select_feature cls_patch
++    --image_aspect_ratio square
++    --attn_implementation flash_attention_2
++    --bf16 True
++    --training_recipe common
++    --tune_type_vision_tower frozen
++    --tune_vision_tower_from_layer 0
++    --tune_type_connector full
++    --num_train_epochs 1
++    --per_device_eval_batch_size 4
++    --gradient_accumulation_steps 1
++    --evaluation_strategy no
++    --save_strategy steps
++    --save_total_limit 1
++    --weight_decay 0.
++    --warmup_ratio 0.03
++    --lr_scheduler_type cosine
++    --logging_steps 1
++    --tf32 False
++    --model_max_length 2048
++    --gradient_checkpointing True
++    --dataloader_num_workers 8
++    --lazy_preprocess True
++    --report_to tensorboard
++    --tokenizer_use_fast False
++)
++
++# Stage 1: pretrain the connector
++torchrun --master_port 22345 --nproc_per_node $GPUS tinyllava/train/train.py "${COMMON[@]}" \
++    --data_path $DATA_PATH \
++    --image_folder $IMAGE_PATH \
++    --conv_version pretrain \
++    --tune_type_llm frozen \
++    --output_dir checkpoints/${RUN_NAME}/pretrain \
++    --per_device_train_batch_size 32 \
++    --save_steps 24000 \
++    --learning_rate 1e-3 \
++    --run_name ${RUN_NAME}-pretrain \
++    "$@"
++
++# Stage 2: fine-tune the connector and the LLM
++torchrun --master_port 22345 --nproc_per_node $GPUS tinyllava/train/train.py "${COMMON[@]}" \
++    --data_path $FINETUNE_DATA_PATH \
++    --image_folder $FINETUNE_IMAGE_PATH \
++    --conv_version qwen2_base \
++    --tune_type_llm full \
++    --group_by_modality_length True \
++    --pretrained_model_path checkpoints/${RUN_NAME}/pretrain \
++    --output_dir checkpoints/${RUN_NAME}/finetune \
++    --per_device_train_batch_size 16 \
++    --save_steps 50000 \
++    --learning_rate 2e-5 \
++    --run_name ${RUN_NAME}-finetune \
++    "$@"
+diff --git a/tinyllava/data/template/formatter.py b/tinyllava/data/template/formatter.py
+index 14b595f..a13672c 100644
+--- a/tinyllava/data/template/formatter.py
++++ b/tinyllava/data/template/formatter.py
+@@ -5,7 +5,7 @@ from typing import  Dict, Union, List
+ 
+ SLOT = Union[str, List[str], Dict[str, str]]
+ 
+-@dataclass
++@dataclass(frozen=True)
+ class Formatter(ABC):
+     slot: SLOT = ""
+ 
+@@ -14,13 +14,13 @@ class Formatter(ABC):
+ 
+ 
+ 
+-@dataclass
++@dataclass(frozen=True)
+ class EmptyFormatter(Formatter):
+     def apply(self, **kwargs) -> SLOT:
+         return self.slot
+ 
+ 
+-@dataclass
++@dataclass(frozen=True)
+ class StringFormatter(Formatter):
+     def apply(self, **kwargs) -> SLOT:
+         msg = ""
+diff --git a/tinyllava/eval/eval_cvbench.py b/tinyllava/eval/eval_cvbench.py
+new file mode 100644
+index 0000000..623eba4
+--- /dev/null
++++ b/tinyllava/eval/eval_cvbench.py
+@@ -0,0 +1,69 @@
++import argparse
++import os
++
++import pandas as pd
++import torch
++from datasets import load_dataset
++from tqdm import tqdm
++
++from tinyllava.data import ImagePreprocess, TextPreprocess
++from tinyllava.eval.eval_mmvp import extract_characters_regex
++from tinyllava.model import load_pretrained_model
++from tinyllava.utils import DEFAULT_IMAGE_TOKEN, Message, disable_torch_init
++
++
++def score(answers_file):
++    """CV-Bench 2D accuracy (mean over the ADE20K and COCO sources) and 3D accuracy (Omni3D source)."""
++    accuracy = 100 * pd.read_csv(answers_file).groupby('source')['result'].mean()
++    return (accuracy['ADE20K'] + accuracy['COCO']) / 2, accuracy['Omni3D']
++
++
++def eval_model(args):
++    disable_torch_init()
++    model, tokenizer, image_processor, _ = load_pretrained_model(args.model_path)
++    model.to(device='cuda')
++    text_processor = TextPreprocess(tokenizer, args.conv_mode)
++    image_processor = ImagePreprocess(image_processor, model.config)
++
++    dataset = load_dataset(args.directory)['test']
++    rows = []
++    for data in tqdm(dataset):
++        msg = Message()
++        msg.add_message(f"{DEFAULT_IMAGE_TOKEN}\n{data['prompt']}\n\n"
++                        "Answer with the option's letter from the given choices directly.")
++        input_ids = text_processor(msg.messages, mode='eval')['input_ids'].unsqueeze(0).cuda()
++
++        image_tensor = image_processor(data['image']).unsqueeze(0).half().cuda()
++        with torch.inference_mode():
++            output_ids = model.generate(
++                input_ids,
++                images=image_tensor,
++                pad_token_id=tokenizer.pad_token_id,
++                do_sample=False,
++                num_beams=1,
++                max_new_tokens=32,
++                use_cache=True)
++        outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
++
++        row = {k: v for k, v in data.items() if k != 'image'}
++        row['prediction'] = outputs
++        row['result'] = int(extract_characters_regex(outputs) == extract_characters_regex(data['answer']))
++        rows.append(row)
++
++    os.makedirs(os.path.dirname(os.path.abspath(args.answers_file)), exist_ok=True)
++    pd.DataFrame(rows).to_csv(args.answers_file)
++
++    accuracy_2d, accuracy_3d = score(args.answers_file)
++    print(f"CV-Bench 2D: {accuracy_2d:.1f}")
++    print(f"CV-Bench 3D: {accuracy_3d:.1f}")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--model-path", type=str, required=True)
++    parser.add_argument("--directory", type=str, default="datasets/CVBench")
++    parser.add_argument("--answers-file", type=str, required=True)
++    parser.add_argument("--conv-mode", type=str, default="qwen2_base")
++    args = parser.parse_args()
++
++    eval_model(args)
+diff --git a/tinyllava/eval/eval_mmvp.py b/tinyllava/eval/eval_mmvp.py
+new file mode 100644
+index 0000000..e16be74
+--- /dev/null
++++ b/tinyllava/eval/eval_mmvp.py
+@@ -0,0 +1,79 @@
++import argparse
++import json
++import os
++
++import pandas as pd
++import torch
++from PIL import Image
++from tqdm import tqdm
++
++from tinyllava.data import ImagePreprocess, TextPreprocess
++from tinyllava.model import load_pretrained_model
++from tinyllava.utils import DEFAULT_IMAGE_TOKEN, Message, disable_torch_init
++
++
++def extract_characters_regex(s):
++    """Return the (lower-case) option letter of an answer such as "(a)", "A" or "A. Open"."""
++    s = s.strip()
++    if ")" in s:
++        index = s.index(")")
++        return s[index - 1:index].lower()
++    return s[:1].lower()
++
++
++def score(answers_file):
++    """MMVP accuracy: a pair of questions on the same image pair counts only if both are answered correctly."""
++    with open(answers_file) as f:
++        correct = [extract_characters_regex(r["response"]) == extract_characters_regex(r["answer"])
++                   for r in map(json.loads, f)]
++    return 100 * sum(a and b for a, b in zip(correct[::2], correct[1::2])) / (len(correct) // 2)
++
++
++def eval_model(args):
++    disable_torch_init()
++    model, tokenizer, image_processor, _ = load_pretrained_model(args.model_path)
++    model.to(device='cuda')
++    text_processor = TextPreprocess(tokenizer, args.conv_mode)
++    image_processor = ImagePreprocess(image_processor, model.config)
++
++    questions = pd.read_csv(os.path.join(args.directory, 'Questions.csv'))
++    os.makedirs(os.path.dirname(os.path.abspath(args.answers_file)), exist_ok=True)
++    with open(args.answers_file, 'w') as ans_file:
++        for _, row in tqdm(questions.iterrows(), total=len(questions)):
++            options = row['Options'].replace('(a)', 'A.').replace(' (b)', '\nB.')
++            msg = Message()
++            msg.add_message(f"{DEFAULT_IMAGE_TOKEN}\n{row['Question']}\n{options}\n\n"
++                            "Answer with the option's letter from the given choices directly.")
++            result = text_processor(msg.messages, mode='eval')
++            input_ids = result['input_ids'].unsqueeze(0).cuda()
++
++            image = Image.open(os.path.join(args.directory, 'MMVP Images', f"{row['Index']}.jpg")).convert('RGB')
++            image_tensor = image_processor(image).unsqueeze(0).half().cuda()
++            with torch.inference_mode():
++                output_ids = model.generate(
++                    input_ids,
++                    images=image_tensor,
++                    pad_token_id=tokenizer.pad_token_id,
++                    do_sample=False,
++                    num_beams=1,
++                    max_new_tokens=1024,
++                    use_cache=True)
++            outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
++
++            ans_file.write(json.dumps({"question_id": int(row['Index']),
++                                       "prompt": result['prompt'],
++                                       "answer": row['Correct Answer'],
++                                       "response": outputs}) + "\n")
++
++    print(f"MMVP: {score(args.answers_file):.1f}")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--model-path", type=str, required=True)
++    parser.add_argument("--directory", type=str, default="datasets/MMVP")
++    parser.add_argument("--answers-file", type=str, required=True)
++    parser.add_argument("--conv-mode", type=str, default="qwen2_base")
++    args = parser.parse_args()
++
++    eval_model(args)
+diff --git a/tinyllava/eval/eval_vqa_average.py b/tinyllava/eval/eval_vqa_average.py
+new file mode 100644
+index 0000000..840d60c
+--- /dev/null
++++ b/tinyllava/eval/eval_vqa_average.py
+@@ -0,0 +1,34 @@
++import argparse
++import glob
++import json
++import os
++
++from tinyllava.eval.eval_cvbench import score as score_cvbench
++from tinyllava.eval.eval_mmvp import score as score_mmvp
++
++
++def score_realworldqa(results_dir):
++    """RealWorldQA accuracy from the latest lmms-eval results file in `results_dir`."""
++    results_file = sorted(glob.glob(os.path.join(results_dir, '*_results.json')))[-1]
++    with open(results_file) as f:
++        return 100 * json.load(f)['results']['realworldqa']['exact_match,flexible-extract']
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(
++        description="Print the MMVP, CV-Bench 2D, CV-Bench 3D and RealWorldQA scores and their average.")
++    parser.add_argument("--mmvp", type=str, required=True, help="answers file written by eval_mmvp")
++    parser.add_argument("--cvbench", type=str, required=True, help="answers file written by eval_cvbench")
++    parser.add_argument("--realworldqa", type=str, required=True, help="lmms-eval output directory of the model")
++    args = parser.parse_args()
++
++    cvbench_2d, cvbench_3d = score_cvbench(args.cvbench)
++    scores = {
++        'MMVP': score_mmvp(args.mmvp),
++        'CV-Bench 2D': cvbench_2d,
++        'CV-Bench 3D': cvbench_3d,
++        'RealWorldQA': score_realworldqa(args.realworldqa),
++    }
++    for name, value in scores.items():
++        print(f"{name}: {value:.1f}")
++    print(f"Average: {sum(scores.values()) / len(scores):.1f}")
+diff --git a/tinyllava/train/tinyllava_trainer.py b/tinyllava/train/tinyllava_trainer.py
+index ca26c59..92b6a7f 100644
+--- a/tinyllava/train/tinyllava_trainer.py
++++ b/tinyllava/train/tinyllava_trainer.py
+@@ -43,6 +43,9 @@ def split_to_even_chunks(indices, lengths, num_chunks):
+ def get_modality_length_grouped_indices(lengths, batch_size, world_size, generator=None):
+     # We need to use torch for the random part as a distributed sampler will set the random seed for torch.
+     assert all(l != 0 for l in lengths), "Should not have zero length."
++    if all(l > 0 for l in lengths) or all(l < 0 for l in lengths):
++        # all samples are in the same modality
++        return get_length_grouped_indices(lengths, batch_size, world_size, generator=generator)
+     mm_indices, mm_lengths = zip(*[(i, l) for i, l in enumerate(lengths) if l > 0])
+     lang_indices, lang_lengths = zip(*[(i, -l) for i, l in enumerate(lengths) if l < 0])
+ 
